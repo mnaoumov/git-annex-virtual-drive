@@ -1,0 +1,35 @@
+{
+  // Where the drive appears.
+  "mountPoint": "X:",
+  "volumeLabel": "git-annex",
+
+  // What the drive remembers between two starts. Never file content.
+  "stateFolder": "%LOCALAPPDATA%\\git-annex-virtual-drive",
+
+  // A new commit and a new waiting file are looked for this often.
+  "pollSeconds": 10,
+
+  // The repository whose names are shown. For one on this machine, set "folder" and leave the prefix out.
+  "repository": {
+    "commandPrefix": ["wsl.exe", "-d", "Ubuntu", "--cd", "/home/me/annex", "--exec"]
+  },
+
+  "content": {
+    // The annex/objects folder of the store that holds everything. It is opened for reading only.
+    "remoteObjects": "\\\\nas\\share\\annex.git\\annex\\objects",
+    // The annex/objects folders on this machine. A file whose content is there is shown in Local.
+    "localObjects": ["C:\\annex\\.git\\annex\\objects"],
+    "remoteTimeoutSeconds": 10,
+    "remotePauseSeconds": 5
+  },
+
+  "outbox": {
+    // The options of "git annex find" that select the files that lack copies.
+    "lackingCopies": ["--lackingcopies=1"],
+    // The shortest time between two such queries.
+    "checkMinutes": 60,
+    // Files that are not in the repository yet, each at its final path. Leave it out when there is no such folder.
+    "waitingFolder": "C:\\annex-outbox",
+    "ignoredNames": ["desktop.ini", "Thumbs.db", ".DS_Store"]
+  }
+}

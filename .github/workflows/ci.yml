@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+permissions:
+  contents: read
+env:
+  DOTNET_PROCESSOR_COUNT: 2
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      # Here the tests over a real git-annex repository run. On the Windows runner they are skipped.
+      - name: Install git-annex
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes git-annex
+      - name: Test the common part
+        run: dotnet run --project tests/Common.Tests
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Install WinFsp
+        run: choco install winfsp --yes --no-progress
+      - name: Build
+        run: dotnet build git-annex-virtual-drive.slnx
+      - name: Style
+        shell: pwsh
+        run: |
+          ./scripts/check-csharp-style.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet format git-annex-virtual-drive.slnx --verify-no-changes --no-restore
+          exit $LASTEXITCODE
+      - name: Test the common part
+        run: dotnet run --project tests/Common.Tests --no-build
+      - name: Test the drive
+        run: dotnet run --project tests/Windows.Tests --no-build

@@ -23,6 +23,13 @@ public sealed class SettingsTests
         Assert.Empty(settings.Content.LocalObjects);
     }
 
+    [Fact]
+    public void ReadsTheExample()
+    {
+        var settings = Settings.Read(Path.Combine(AppContext.BaseDirectory, "settings.example.json"));
+        Assert.Equal(@"C:\annex-outbox", settings.Outbox.WaitingFolder);
+    }
+
     [Theory]
     [InlineData("\"mountPoint\"", "\"mountpiont\"")]
     [InlineData("\"stateFolder\": \"state\"", "\"stateFolder\": \"state\", \"pollSeconds\": 0")]
