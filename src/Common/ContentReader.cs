@@ -16,7 +16,6 @@ public sealed class ContentReader(ContentSettings settings, Repository repositor
     private const int READ_AHEAD_BLOCKS = 4;
     private const int MEMORY_BLOCKS = 64;
     private const int PARALLEL_REMOTE_READS = 8;
-    private const string GIT_PREFIX = "git:";
     private static readonly TimeSpan longestDownload = TimeSpan.FromHours(1);
 
     private readonly ConcurrentDictionary<(string Key, long Block), Lazy<Task<byte[]>>> blocks = new();
@@ -26,13 +25,15 @@ public sealed class ContentReader(ContentSettings settings, Repository repositor
     private long remoteDownUntil;
     private long remoteBytes;
 
+    public bool IsRemotePaused => Environment.TickCount64 < Interlocked.Read(ref remoteDownUntil);
+
     public long RemoteBytes => Interlocked.Read(ref remoteBytes);
 
     public int LocalKeyCount => localKeys.Count;
 
     public bool IsLocal(string key)
     {
-        return key.StartsWith(GIT_PREFIX, StringComparison.Ordinal) || localKeys.Contains(key);
+        return AnnexKey.IsInGit(key) || localKeys.Contains(key);
     }
 
     /// <summary>Whether the content of a key lies in a local store, as opposed to in git itself.</summary>
@@ -104,15 +105,15 @@ public sealed class ContentReader(ContentSettings settings, Repository repositor
     /// <summary>Reads a part of a key that is not on this machine. Fails with an exception, and never waits without a limit.</summary>
     public async Task<byte[]> ReadRemoteAsync(string key, long size, long offset, int length)
     {
-        length = (int)Math.Min(length, size - offset);
+        length = (int) Math.Min(length, size - offset);
         var result = new byte[length];
         var copied = 0;
         while (copied < length)
         {
             var (block, start) = Math.DivRem(offset + copied, BLOCK_SIZE);
             var data = await GetBlock(key, size, block);
-            var count = Math.Min(length - copied, data.Length - (int)start);
-            Buffer.BlockCopy(data, (int)start, result, copied, count);
+            var count = Math.Min(length - copied, data.Length - (int) start);
+            Buffer.BlockCopy(data, (int) start, result, copied, count);
             copied += count;
         }
 
@@ -154,14 +155,14 @@ public sealed class ContentReader(ContentSettings settings, Repository repositor
 
     private async Task<byte[]> LoadBlock(string key, long size, long block)
     {
-        if (key.StartsWith(GIT_PREFIX, StringComparison.Ordinal))
+        if (AnnexKey.IsInGit(key))
         {
-            var content = await repository.ReadBlobAsync(key[GIT_PREFIX.Length..]);
-            var start = (int)(block * BLOCK_SIZE);
+            var content = await repository.ReadBlobAsync(key[AnnexKey.GIT_PREFIX.Length..]);
+            var start = (int) (block * BLOCK_SIZE);
             return content.AsSpan(start, Math.Min(BLOCK_SIZE, content.Length - start)).ToArray();
         }
 
-        if (Environment.TickCount64 < Interlocked.Read(ref remoteDownUntil))
+        if (IsRemotePaused)
         {
             throw new RemoteUnavailableException("The remote store did not answer a moment ago.");
         }
@@ -190,9 +191,9 @@ public sealed class ContentReader(ContentSettings settings, Repository repositor
             _ = work.ContinueWith(static task => task.Exception, TaskContinuationOptions.OnlyOnFaulted);
             return await work.WaitAsync(timeout);
         }
-        catch (Exception e) when (e is TimeoutException || (e is IOException && e is not FileNotFoundException and not EndOfStreamException && !Directory.Exists(settings.RemoteObjects)))
+        catch (Exception e) when (e is TimeoutException || (e is IOException && e is not FileNotFoundException and not DirectoryNotFoundException and not EndOfStreamException))
         {
-            Interlocked.Exchange(ref remoteDownUntil, Environment.TickCount64 + (long)TimeSpan.FromSeconds(settings.RemotePauseSeconds).TotalMilliseconds);
+            Interlocked.Exchange(ref remoteDownUntil, Environment.TickCount64 + (long) TimeSpan.FromSeconds(settings.RemotePauseSeconds).TotalMilliseconds);
             throw new RemoteUnavailableException("The remote store does not answer.", e);
         }
     }

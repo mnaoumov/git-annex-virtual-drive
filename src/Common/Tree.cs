@@ -1,7 +1,25 @@
 namespace GitAnnexVirtualDrive;
 
+/// <summary>The three folders of the drive. Each shows the same paths, All with every file.</summary>
+public enum View
+{
+    All,
+    Local,
+    Outbox
+}
+
+public enum TreeChange
+{
+    Added,
+    Removed,
+    Modified
+}
+
 /// <summary>A file that waits outside the repository, at its final path.</summary>
 public sealed record WaitingFile(string FullPath, long Size, DateTime Time);
+
+/// <summary>What the repository says about a file. The key is <c>git:</c> and a blob id for a file that git itself holds.</summary>
+public sealed record CommittedFile(string Key, long Size, DateTime Time, bool LacksCopies);
 
 /// <summary>One file or folder. A folder also counts how many files below it are local or lack copies.</summary>
 public sealed class Node
@@ -21,7 +39,7 @@ public sealed class Node
     /// <summary>The name in the repository. It differs when the system of the drive does not allow it.</summary>
     public string RepositoryName { get; }
 
-    public ulong Id { get; } = (ulong)Interlocked.Increment(ref lastId);
+    public ulong Id { get; } = (ulong) Interlocked.Increment(ref lastId);
 
     public Node? Parent { get; internal set; }
 
@@ -53,6 +71,17 @@ public sealed class Node
 
     internal Node[]? Sorted { get; set; }
 
+    /// <summary>Whether a view shows this file, or a file below this folder.</summary>
+    public bool IsIn(View view)
+    {
+        return view switch
+        {
+            View.Local => LocalCount > 0,
+            View.Outbox => OutboxCount > 0,
+            _ => true
+        };
+    }
+
     public string GetPath(char separator)
     {
         var parts = new Stack<string>();
@@ -71,10 +100,14 @@ public sealed class Node
 }
 
 /// <summary>All names in memory. A caller holds <see cref="Gate"/> while it reads or changes them.</summary>
-public sealed class Tree(Func<string, string> toShownName, Func<string, bool> isLocal)
+public sealed class Tree(Func<string, string> toShownName, Func<string, bool> isKept)
 {
     private const char SEPARATOR = '/';
+    private readonly SortedDictionary<string, CommittedFile> collisions = new(StringComparer.Ordinal);
     private long generation;
+
+    /// <summary>Called inside the gate for each file and folder that comes, goes or changes in a view.</summary>
+    public Action<Node, View, TreeChange>? Changed { get; set; }
 
     public Lock Gate { get; } = new();
 
@@ -85,7 +118,7 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
     public long TotalSize { get; private set; }
 
     /// <summary>Paths that cannot be shown, because another name in the folder differs from them only by case.</summary>
-    public SortedSet<string> Collisions { get; } = new(StringComparer.Ordinal);
+    public IReadOnlyCollection<string> Collisions => collisions.Keys;
 
     public long Generation => generation;
 
@@ -102,23 +135,25 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
         return node is not null && IsSameName(node, path) ? node : null;
     }
 
-    public void SetCommitted(string path, string key, long size, DateTime time)
+    public void SetCommitted(string path, CommittedFile file)
     {
         var node = Ensure(path);
         if (node is null)
         {
-            Collisions.Add(path);
+            collisions[path] = file;
             return;
         }
 
+        collisions.Remove(path);
         Change(node, () =>
         {
-            node.LacksCopies = node.Key != key && key != "" && !key.StartsWith("git:", StringComparison.Ordinal);
-            node.Key = key;
-            node.CommittedSize = size;
-            node.CommittedTime = time;
+            node.LacksCopies = file.LacksCopies;
+            node.Key = file.Key;
+            node.CommittedSize = file.Size;
+            node.CommittedTime = file.Time;
             node.Generation = ++generation;
         });
+        var time = file.Time;
         for (var folder = node.Parent; folder is not null && folder.CommittedTime < time; folder = folder.Parent)
         {
             folder.CommittedTime = time;
@@ -127,27 +162,57 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
 
     public void RemoveCommitted(string path)
     {
-        Collisions.Remove(path);
-        if (FindCommitted(path) is not { IsFolder: false } node)
+        if (collisions.Remove(path) || FindCommitted(path) is not { IsFolder: false, Key: not null } node)
         {
             return;
         }
 
-        Change(node, () => node.Key = null);
+        Change(node, () =>
+        {
+            node.Key = null;
+            node.LacksCopies = false;
+            node.CommittedSize = 0;
+            node.Generation = ++generation;
+        });
         RemoveIfEmpty(node);
     }
 
-    /// <summary>Puts a waiting file at its path, over the committed file there if there is one.</summary>
-    public void SetWaiting(string path, WaitingFile file)
+    /// <summary>Shows the paths that could not be shown before, where the name in their way is gone.</summary>
+    public void RetryCollisions()
     {
-        if (Ensure(path, isExact: false) is { } node)
+        foreach (var (path, file) in collisions.ToArray())
         {
-            Change(node, () => node.Waiting = file);
+            SetCommitted(path, file);
         }
-        else
+    }
+
+    /// <summary>For each of the keys that a file has now: whether it lacks copies.</summary>
+    public Dictionary<string, bool> GetLackingCopies(IReadOnlySet<string> keys)
+    {
+        var result = new Dictionary<string, bool>();
+        foreach (var node in Files(Root))
         {
-            Collisions.Add(path);
+            if (node.Key is not null && keys.Contains(node.Key))
+            {
+                result[node.Key] = node.LacksCopies || result.GetValueOrDefault(node.Key);
+            }
         }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Puts a waiting file at its path, over the committed file there if there is one. Returns false when a name is in its way.
+    /// </summary>
+    public bool SetWaiting(string path, WaitingFile file)
+    {
+        if (Ensure(path, isExact: false) is not { } node)
+        {
+            return false;
+        }
+
+        Change(node, () => node.Waiting = file);
+        return true;
     }
 
     public void RemoveWaiting(string path)
@@ -178,7 +243,7 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
         {
             if (node.Generation <= askedAt && node.LacksCopies != lacking.Contains(node))
             {
-                Change(node, () => node.LacksCopies = !node.LacksCopies);
+                Change(node, () => node.LacksCopies = !node.LacksCopies, isContentChange: false);
             }
         }
     }
@@ -190,7 +255,7 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
         {
             if (node.LocalCount != CountLocal(node))
             {
-                Change(node, static () => { });
+                Recount(node);
             }
         }
     }
@@ -271,6 +336,7 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
         folder.Children!.Add(node.Name, node);
         folder.Sorted = null;
         FileCount += isFolder ? 0 : 1;
+        Changed?.Invoke(node, View.All, TreeChange.Added);
         return node;
     }
 
@@ -285,7 +351,7 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
         }
     }
 
-    private static void RemoveEmptyFolders(Node folder)
+    private void RemoveEmptyFolders(Node folder)
     {
         while (folder.Parent is not null && folder.Children!.Count == 0)
         {
@@ -296,17 +362,27 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
     }
 
     // The parent stays set, because an open handle may still ask for the path.
-    private static void Detach(Node node)
+    private void Detach(Node node)
     {
+        Changed?.Invoke(node, View.All, TreeChange.Removed);
         node.Parent!.Children!.Remove(node.Name);
         node.Parent.Sorted = null;
     }
 
-    private void Change(Node node, Action change)
+    private void Change(Node node, Action change, bool isContentChange = true)
     {
         var size = node.Size;
         change();
         TotalSize += node.Size - size;
+        Recount(node);
+        if (isContentChange)
+        {
+            Changed?.Invoke(node, View.All, TreeChange.Modified);
+        }
+    }
+
+    private void Recount(Node node)
+    {
         var local = CountLocal(node) - node.LocalCount;
         var outbox = (node.Waiting is not null || (node.Key is not null && node.LacksCopies) ? 1 : 0) - node.OutboxCount;
         if (local == 0 && outbox == 0)
@@ -318,11 +394,31 @@ public sealed class Tree(Func<string, string> toShownName, Func<string, bool> is
         {
             current.LocalCount += local;
             current.OutboxCount += outbox;
+            ReportView(current, View.Local, current.LocalCount, local);
+            ReportView(current, View.Outbox, current.OutboxCount, outbox);
+        }
+    }
+
+    // A node comes into a view with its first file there, and goes with its last one.
+    private void ReportView(Node node, View view, int count, int change)
+    {
+        if (node.Parent is null || change == 0)
+        {
+            return;
+        }
+
+        if (count == 0)
+        {
+            Changed?.Invoke(node, view, TreeChange.Removed);
+        }
+        else if (count == change)
+        {
+            Changed?.Invoke(node, view, TreeChange.Added);
         }
     }
 
     private int CountLocal(Node node)
     {
-        return node.Key is not null && isLocal(node.Key) ? 1 : 0;
+        return node.Key is not null && isKept(node.Key) ? 1 : 0;
     }
 }

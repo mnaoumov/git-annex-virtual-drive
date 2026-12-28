@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -23,8 +24,11 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
     private const int RAW_NEW_MODE = 1;
     private const int RAW_STATUS = 4;
     private const int HEXADECIMAL_DIGITS_IN_ID = 32;
+    private const int CAT_EXIT_MILLISECONDS = 2000;
     private const int READ_BUFFER_SIZE = 1 << 16;
     private static readonly TimeSpan quickTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan readTimeout = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan findTimeout = TimeSpan.FromMinutes(60);
 
     private readonly SemaphoreSlim catGate = new(1);
     private Process? cat;
@@ -48,7 +52,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
     public async Task<List<CommittedChange>> GetChangesAsync(string from, string to)
     {
         var times = await GetTimesAsync(from == EMPTY_TREE ? to : $"{from}..{to}");
-        var output = await RunAsync(null, null, "git", "--no-optional-locks", "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", from, to);
+        var output = await RunAsync(readTimeout, CancellationToken.None, "git", "--no-optional-locks", "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", from, to);
         var tokens = Encoding.UTF8.GetString(output).Split('\0');
         var removed = new List<CommittedChange>();
         var present = new List<(string Path, string Id)>();
@@ -78,7 +82,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
     /// <summary>The paths of <c>git annex find</c> with the given matching options. Takes minutes in a large repository.</summary>
     public async Task<HashSet<string>> FindAsync(IEnumerable<string> matching, CancellationToken cancellation)
     {
-        var output = await RunAsync(null, cancellation, ["git", "--no-optional-locks", "-c", "annex.merge-annex-branches=false", "annex", "find", .. matching, "--print0"]);
+        var output = await RunAsync(findTimeout, cancellation, ["git", "--no-optional-locks", "-c", "annex.merge-annex-branches=false", "annex", "find", .. matching, "--print0"]);
         return [.. Encoding.UTF8.GetString(output).Split('\0', StringSplitOptions.RemoveEmptyEntries)];
     }
 
@@ -91,7 +95,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
     /// <summary>When each blob first came to its path. A rename in one folder keeps the blob, so it keeps the date.</summary>
     private async Task<Dictionary<UInt128, DateTime>> GetTimesAsync(string range)
     {
-        var output = await RunAsync(null, null, "git", "--no-optional-locks", "log", "--raw", "-z", "--no-abbrev", "--no-renames", "--diff-filter=AMT", $"--format={TIME_MARK}%ct", "-m", "--first-parent", range);
+        var output = await RunAsync(readTimeout, CancellationToken.None, "git", "--no-optional-locks", "log", "--raw", "-z", "--no-abbrev", "--no-renames", "--diff-filter=AMT", $"--format={TIME_MARK}%ct", "-m", "--first-parent", range);
         var result = new Dictionary<UInt128, DateTime>();
         var time = default(DateTime);
         foreach (var token in Split(output))
@@ -117,7 +121,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
         var start = 0;
         while (start < data.Length)
         {
-            var end = Array.IndexOf(data, (byte)0, start);
+            var end = Array.IndexOf(data, (byte) 0, start);
             end = end < 0 ? data.Length : end;
             yield return start..end;
             start = end + 1;
@@ -138,6 +142,8 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
         }
 
         using var process = Start(["git", "--no-optional-locks", "cat-file", "--batch", "--buffer"]);
+        using var limit = new CancellationTokenSource(readTimeout);
+        await using var registration = limit.Token.Register(() => Kill(process));
         var error = process.StandardError.ReadToEndAsync();
         var feed = Task.Run(async () =>
         {
@@ -153,7 +159,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
                 throw new InvalidDataException($"git cat-file answered '{string.Join(' ', header)}' for {id}");
             }
 
-            result[id] = AnnexKey.FromBlob(body) is { } key ? (key, AnnexKey.GetSize(key) ?? 0) : ($"git:{id}", body.Length);
+            result[id] = AnnexKey.FromBlob(body) is { } key ? (key, AnnexKey.GetSize(key) ?? 0) : (AnnexKey.GIT_PREFIX + id, body.Length);
         }
 
         await feed;
@@ -170,7 +176,6 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
             {
                 StopCat();
                 cat = Start(["git", "--no-optional-locks", "cat-file", "--batch"]);
-                cat.ErrorDataReceived += static (_, _) => { };
                 cat.BeginErrorReadLine();
                 catOutput = new BufferedStream(cat.StandardOutput.BaseStream, READ_BUFFER_SIZE);
             }
@@ -225,13 +230,19 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
             return;
         }
 
+        // The end of its input ends git by itself, also behind a launcher or inside WSL, where a kill would not reach it.
         try
         {
-            cat.Kill();
+            cat.StandardInput.Close();
         }
-        catch (InvalidOperationException)
+        catch (IOException)
         {
-            // It ended by itself.
+            // It ended before.
+        }
+
+        if (!cat.WaitForExit(CAT_EXIT_MILLISECONDS))
+        {
+            Kill(cat);
         }
 
         cat.Dispose();
@@ -239,28 +250,37 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
         catOutput = null;
     }
 
-    private async Task<byte[]> RunAsync(string? input, CancellationToken? cancellation, params string[] command)
+    private static void Kill(Process process)
     {
-        using var process = Start(command);
         try
         {
-            var token = cancellation ?? CancellationToken.None;
+            process.Kill(entireProcessTree: true);
+        }
+        catch (Exception e) when (e is InvalidOperationException or Win32Exception or AggregateException)
+        {
+            // It ended by itself.
+        }
+    }
+
+    private async Task<byte[]> RunAsync(TimeSpan timeout, CancellationToken cancellation, params string[] command)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        limit.CancelAfter(timeout);
+        var token = limit.Token;
+        using var process = Start(command);
+        process.StandardInput.Close();
+        try
+        {
             var error = process.StandardError.ReadToEndAsync(token);
             using var output = new MemoryStream();
             var copy = process.StandardOutput.BaseStream.CopyToAsync(output, token);
-            if (input is not null)
-            {
-                await process.StandardInput.WriteAsync(input);
-            }
-
-            process.StandardInput.Close();
             await copy;
             await process.WaitForExitAsync(token);
             return process.ExitCode == 0 ? output.ToArray() : throw new InvalidOperationException($"{string.Join(' ', command)} ended with {process.ExitCode}: {(await error).Replace("\0", "").Trim()}");
         }
         catch (OperationCanceledException)
         {
-            process.Kill(entireProcessTree: true);
+            Kill(process);
             throw;
         }
     }

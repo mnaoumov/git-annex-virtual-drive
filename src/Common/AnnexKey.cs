@@ -6,6 +6,9 @@ namespace GitAnnexVirtualDrive;
 /// <summary>Reads what git stores for an annexed file, and finds the object of a key.</summary>
 public static class AnnexKey
 {
+    /// <summary>Stands before a blob id, in place of a key, for a file whose content git itself holds.</summary>
+    public const string GIT_PREFIX = "git:";
+
     private const string OBJECTS = "annex/objects/";
     private const int HASH_FOLDER_LENGTH = 3;
 
@@ -23,7 +26,7 @@ public static class AnnexKey
             return null;
         }
 
-        var lineEnd = blob.IndexOf((byte)'\n');
+        var lineEnd = blob.IndexOf((byte) '\n');
         var line = Encoding.UTF8.GetString(lineEnd < 0 ? blob : blob[..lineEnd]).TrimEnd('\r').Replace('\\', '/');
         var isPointer = line.StartsWith("/" + OBJECTS, StringComparison.Ordinal);
         var isLink = line.Contains(".git/" + OBJECTS, StringComparison.Ordinal);
@@ -34,6 +37,11 @@ public static class AnnexKey
 
         var name = line[(line.LastIndexOf('/') + 1)..];
         return name.Length == 0 ? null : name;
+    }
+
+    public static bool IsInGit(string key)
+    {
+        return key.StartsWith(GIT_PREFIX, StringComparison.Ordinal);
     }
 
     /// <summary>The size a key states, or null for a key without one.</summary>
