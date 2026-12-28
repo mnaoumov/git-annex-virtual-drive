@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>GitAnnexVirtualDrive.Common</AssemblyName>
+    <RootNamespace>GitAnnexVirtualDrive</RootNamespace>
+  </PropertyGroup>
+</Project>
