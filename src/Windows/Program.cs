@@ -21,6 +21,8 @@ public static class Program
     private const int BYTES_IN_MEGABYTE_SHIFT = 20;
     private const string STATUS = "status";
     private const string STOP = "stop";
+    private const string UNDO = "undo";
+    private const string FAILED = "failed: ";
     private static readonly TimeSpan loadPause = TimeSpan.FromSeconds(30);
     private static readonly JsonSerializerOptions jsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
     private static readonly Lock logGate = new();
@@ -38,6 +40,10 @@ public static class Program
                     return await MountAsync(Settings.Read(path));
                 case [STATUS or STOP, var path]:
                     return await AskAsync(Settings.Read(path), arguments[0]);
+                case [UNDO, var path]:
+                    return await AskAsync(Settings.Read(path), UNDO);
+                case [UNDO, var path, var commit]:
+                    return await AskAsync(Settings.Read(path), $"{UNDO} {commit}");
                 case ["--version"]:
                     Console.WriteLine(Version);
                     return EXIT_OK;
@@ -59,11 +65,14 @@ public static class Program
     private static void PrintHelp(TextWriter writer)
     {
         writer.WriteLine($"""
-            git-annex-virtual-drive {Version}: a read-only drive over a git-annex repository
+            git-annex-virtual-drive {Version}: a drive over a git-annex repository
 
             git-annex-virtual-drive mount <settings.json>    show the drive until it is stopped
             git-annex-virtual-drive status <settings.json>   print the state of the running drive as JSON
-            git-annex-virtual-drive stop <settings.json>     stop the running drive
+            git-annex-virtual-drive stop <settings.json>     commit what is pending, and stop the running drive
+            git-annex-virtual-drive undo <settings.json> [commit]
+                                                             undo the last series of changes, or the given commit of
+                                                             the drive, with a new commit
 
             Exit codes: 0 done, 1 failed, 2 wrong usage, 3 no such drive is running.
 
@@ -75,6 +84,7 @@ public static class Program
     private static async Task<int> MountAsync(Settings settings)
     {
         using var stopping = new CancellationTokenSource();
+        using var finished = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {
             e.Cancel = true;
@@ -94,11 +104,12 @@ public static class Program
         }
 
         using var store = new Store(settings, WindowsNames.ToShown, Log);
-        var drive = new ReadOnlyDrive(store, settings, Log);
+        var drive = new Drive(store, settings, Log);
         var startedAt = DateTime.UtcNow;
-        var serving = ServeAsync(pipe, settings, () => GetStatus(settings, startedAt, drive, store), stopping);
+        var serving = ServeAsync(pipe, settings, store, () => GetStatus(settings, startedAt, drive, store), stopping, finished.Token);
         if (!await LoadAsync(store, stopping.Token))
         {
+            await finished.CancelAsync();
             await serving;
             return EXIT_OK;
         }
@@ -126,6 +137,10 @@ public static class Program
         await store.RunAsync(stopping.Token);
         host.Unmount();
         Log("unmounted");
+        await store.FinishAsync();
+
+        // Until here the pipe answers, so whoever stopped the drive can see when it is really gone.
+        await finished.CancelAsync();
         await serving;
         return EXIT_OK;
     }
@@ -163,12 +178,12 @@ public static class Program
         return false;
     }
 
-    private static DriveStatus GetStatus(Settings settings, DateTime startedAt, ReadOnlyDrive drive, Store store)
+    private static DriveStatus GetStatus(Settings settings, DateTime startedAt, Drive drive, Store store)
     {
         return new DriveStatus(Environment.ProcessId, Version, settings.MountPoint, startedAt, Environment.WorkingSet >> BYTES_IN_MEGABYTE_SHIFT, drive.ReadErrors, store.GetStatus());
     }
 
-    private static async Task ServeAsync(NamedPipeServerStream pipe, Settings settings, Func<DriveStatus> getStatus, CancellationTokenSource stopping)
+    private static async Task ServeAsync(NamedPipeServerStream pipe, Settings settings, Store store, Func<DriveStatus> getStatus, CancellationTokenSource stopping, CancellationToken finished)
     {
         while (true)
         {
@@ -176,24 +191,29 @@ public static class Program
             {
                 await using (pipe)
                 {
-                    await pipe.WaitForConnectionAsync(stopping.Token);
-                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+                    await pipe.WaitForConnectionAsync(finished);
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(finished);
                     limit.CancelAfter(CONNECT_MILLISECONDS);
                     using var reader = new StreamReader(pipe, leaveOpen: true);
                     var command = await reader.ReadLineAsync(limit.Token);
+                    var answer = command switch
+                    {
+                        STOP => "stopping",
+                        _ when command?.Split(' ')[0] == UNDO => await UndoAsync(store, command[UNDO.Length..].Trim()),
+                        _ => JsonSerializer.Serialize(getStatus(), jsonOptions)
+                    };
                     await using (var writer = new StreamWriter(pipe, leaveOpen: true))
                     {
-                        await writer.WriteLineAsync(command == STOP ? "stopping" : JsonSerializer.Serialize(getStatus(), jsonOptions));
+                        await writer.WriteLineAsync(answer);
                     }
 
                     if (command == STOP)
                     {
                         await stopping.CancelAsync();
-                        return;
                     }
                 }
             }
-            catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+            catch (OperationCanceledException) when (finished.IsCancellationRequested)
             {
                 return;
             }
@@ -203,6 +223,19 @@ public static class Program
             }
 
             pipe = CreatePipe(settings, isFirst: false);
+        }
+    }
+
+    private static async Task<string> UndoAsync(Store store, string commit)
+    {
+        try
+        {
+            return $"undone: {await store.UndoAsync(commit.Length == 0 ? null : commit)}";
+        }
+        catch (Exception e)
+        {
+            Log($"undo: {e.Message}");
+            return FAILED + e.Message;
         }
     }
 
@@ -225,8 +258,9 @@ public static class Program
         }
 
         using var reader = new StreamReader(pipe);
-        Console.Write(await reader.ReadToEndAsync());
-        return EXIT_OK;
+        var answer = await reader.ReadToEndAsync();
+        Console.Write(answer);
+        return answer.StartsWith(FAILED, StringComparison.Ordinal) ? EXIT_FAILED : EXIT_OK;
     }
 
     private static NamedPipeServerStream CreatePipe(Settings settings, bool isFirst)

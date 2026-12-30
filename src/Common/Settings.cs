@@ -25,6 +25,9 @@ public sealed record Settings
 
     public OutboxSettings Outbox { get; init; } = new();
 
+    /// <summary>What the drive may change. Without it the drive is read-only.</summary>
+    public ChangeSettings? Changes { get; init; }
+
     /// <summary>How often a new commit and a new waiting file are looked for.</summary>
     public int PollSeconds { get; init; } = 10;
 
@@ -39,9 +42,9 @@ public sealed record Settings
     public static Settings Parse(string json)
     {
         var settings = JsonSerializer.Deserialize<Settings>(json, jsonOptions) ?? throw new JsonException("The settings are empty.");
-        if (settings.PollSeconds < 1 || settings.Content.RemoteTimeoutSeconds < 1 || settings.Outbox.CheckMinutes < 1)
+        if (settings.PollSeconds < 1 || settings.Content.RemoteTimeoutSeconds < 1 || settings.Outbox.CheckMinutes < 1 || settings.Changes is { QuietSeconds: < 1 })
         {
-            throw new JsonException("pollSeconds, remoteTimeoutSeconds and checkMinutes must be 1 or more.");
+            throw new JsonException("pollSeconds, remoteTimeoutSeconds, checkMinutes and quietSeconds must be 1 or more.");
         }
 
         return settings with
@@ -74,6 +77,25 @@ public sealed record ContentSettings
 
     /// <summary>After a timeout, how long a read fails at once instead of waiting again.</summary>
     public int RemotePauseSeconds { get; init; } = 5;
+}
+
+/// <summary>How renames, moves and deletes in the drive become commits. All paths are paths in the repository.</summary>
+public sealed record ChangeSettings
+{
+    /// <summary>After this long without a change, the changes since the last commit become one commit.</summary>
+    public int QuietSeconds { get; init; } = 60;
+
+    /// <summary>What a commit message starts with, for example <c>chore: </c>.</summary>
+    public string MessagePrefix { get; init; } = "";
+
+    /// <summary>Files and folders that stay as they are, with everything in them and with the names of the folders above.</summary>
+    public string[] ReadOnlyPaths { get; init; } = [];
+
+    /// <summary>Folders that keep their place, with the names of the folders above. What is in them can change.</summary>
+    public string[] FixedFolders { get; init; } = [];
+
+    /// <summary>A command that runs in the repository after a commit of the drive, for example to publish it.</summary>
+    public string[] AfterCommit { get; init; } = [];
 }
 
 /// <summary>Which files lack copies.</summary>

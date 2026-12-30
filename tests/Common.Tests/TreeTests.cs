@@ -98,6 +98,47 @@ public sealed class TreeTests
         Assert.Contains("All Removed a", events);
     }
 
+    [Fact]
+    public void AMoveCarriesTheCountsAndIsReportedInEachView()
+    {
+        kept.Add("kept");
+        Set("a/b/one", "kept", isLacking: true);
+        Set("a/two", "far");
+        var events = new List<string>();
+        tree.Changed = (node, view, change) => events.Add($"{view} {change} {node.GetPath('/')}");
+        tree.Move(tree.FindShown("a/b")!, tree.Root, "c");
+        Assert.Contains("Local Removed a/b", events);
+        Assert.Contains("Local Removed a", events);
+        Assert.Contains("Local Added c", events);
+        Assert.Contains("Outbox Added c", events);
+        Assert.Equal((0, 0), (tree.FindShown("a")!.LocalCount, tree.FindShown("a")!.OutboxCount));
+        Assert.Equal((1, 1), (tree.FindShown("c")!.LocalCount, tree.Root.OutboxCount));
+        Assert.Equal((2, 2L), (tree.FileCount, tree.TotalSize));
+
+        tree.Delete(tree.FindShown("c/one")!);
+        Assert.Equal((1, 1L, 0, 0), (tree.FileCount, tree.TotalSize, tree.Root.LocalCount, tree.Root.OutboxCount));
+        Assert.Equal(["c"], tree.MadeFolders);
+    }
+
+    [Fact]
+    public void ANameThatIsShownDifferentlyStaysAsItIsInAMove()
+    {
+        Set("a:b", "1");
+        tree.Move(tree.FindShown("a_b")!, tree.MakeFolder(tree.Root, "folder"), "a_b");
+        Assert.Equal([("a:b", "folder/a:b")], tree.GetPending().Select(static change => (change.From, change.To!)));
+    }
+
+    [Fact]
+    public void FoldersOfTwoSpellingsKeepTheirCommittedPaths()
+    {
+        Set("Folder/one", "1");
+        Set("folder/two", "2");
+        tree.Move(tree.FindShown("folder")!, tree.Root, "moved");
+        Assert.Equal([("Folder/one", "moved/one"), ("folder/two", "moved/two")], tree.GetPending().Select(static change => (change.From, change.To!)).Order());
+        tree.RemoveCommitted("folder/two");
+        Assert.Equal(1, tree.PendingCount);
+    }
+
     private void Set(string path, string key, bool isLacking = false)
     {
         tree.SetCommitted(path, new CommittedFile(key, 1, time, isLacking));

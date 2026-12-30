@@ -8,18 +8,56 @@ namespace GitAnnexVirtualDrive;
 /// <summary>A change of one path between two commits. The key is null when the path went away.</summary>
 public sealed record CommittedChange(string Path, string? Key, long Size, DateTime Time);
 
+/// <summary>A file in a commit: its mode and its blob.</summary>
+public sealed record TreeEntry(string Mode, string Id);
+
+/// <summary>What a commit does to one path. No entry removes it. <see cref="Content"/> is a new blob in place of an id.</summary>
+public sealed record Edit(string Path, TreeEntry? Entry, byte[]? Content = null);
+
+/// <summary>A path that a commit changed, with what it was before and after.</summary>
+public sealed record EntryChange(string Path, TreeEntry? Old, TreeEntry? New);
+
+/// <summary>A commit that the drive made: a series of changes, or the undo of the commit it names.</summary>
+public sealed record DriveCommit(string Id, string? Undoes);
+
 /// <summary>
-/// Reads names from a repository with <c>git</c> and <c>git annex</c>. It never writes there: git takes no optional
-/// locks, and git-annex does not merge its branches.
+/// Reads names from a repository with <c>git</c> and <c>git annex</c>. Reading never writes there: git takes no optional
+/// locks, and git-annex does not merge its branches. Only <see cref="BuildCommitAsync"/> and
+/// <see cref="FastForwardAsync"/> write.
 /// </summary>
 public sealed class Repository(RepositorySettings settings) : IDisposable
 {
     /// <summary>The tree with no files, which every git repository knows.</summary>
     public const string EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-    private const string FULL_ID_ZEROS = "0000000000000000000000000000000000000000";
+    /// <summary>Marks a commit of the drive, so that it can be found and undone.</summary>
+    public const string SERIES_TRAILER = "Virtual-Drive-Series";
+
+    public const string UNDO_TRAILER = "Virtual-Drive-Undoes";
+
+    // It keeps a commit that has not landed from being collected as garbage.
+    private const string NEXT_REF = "refs/git-annex-virtual-drive/next";
+
+    // The hook sees the commit as git commit would show it: staged, in an index of its own.
+    private const string CHECK_SCRIPT = """
+        !f() {
+            index=$(git rev-parse --absolute-git-dir)/git-annex-virtual-drive-index || return 1
+            rm -f "$index" "$index.lock"
+            GIT_INDEX_FILE=$index
+            export GIT_INDEX_FILE
+            git read-tree "$1" && git hook run --ignore-missing pre-commit
+            result=$?
+            rm -f "$index" "$index.lock"
+            return $result
+        }; f
+        """;
+
+    private const int SEARCHED_COMMITS = 2000;
+    private const int MAXIMUM_ERROR_LENGTH = 2000;
+    public const string HEAD = "HEAD";
     private const string SUBMODULE_MODE = "160000";
     private const char TIME_MARK = '\x01';
+    private const int RAW_OLD_ID = 2;
     private const int RAW_NEW_ID = 3;
     private const int RAW_NEW_MODE = 1;
     private const int RAW_STATUS = 4;
@@ -86,6 +124,134 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
         return [.. Encoding.UTF8.GetString(output).Split('\0', StringSplitOptions.RemoveEmptyEntries)];
     }
 
+    /// <summary>Every file of a commit.</summary>
+    public async Task<Dictionary<string, TreeEntry>> ListAsync(string commit)
+    {
+        var output = await RunAsync(readTimeout, CancellationToken.None, "git", "--no-optional-locks", "ls-tree", "-r", "-z", "--full-tree", commit);
+        var result = new Dictionary<string, TreeEntry>(StringComparer.Ordinal);
+        foreach (var line in Encoding.UTF8.GetString(output).Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            // <mode> <type> <id> TAB <path>
+            var tab = line.IndexOf('\t');
+            var fields = line[..tab].Split(' ');
+            result[line[(tab + 1)..]] = new TreeEntry(fields[0], fields[^1]);
+        }
+
+        return result;
+    }
+
+    /// <summary>What a commit changed against its first parent.</summary>
+    public async Task<List<EntryChange>> GetEntryChangesAsync(string commit)
+    {
+        var output = await RunAsync(readTimeout, CancellationToken.None, "git", "--no-optional-locks", "diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", $"{commit}^1", commit);
+        var tokens = Encoding.UTF8.GetString(output).Split('\0');
+        var result = new List<EntryChange>();
+        for (var index = 0; index + 1 < tokens.Length; index += 2)
+        {
+            var fields = tokens[index].TrimStart(':').Split(' ');
+            result.Add(new EntryChange(tokens[index + 1], ToEntry(fields[0], fields[RAW_OLD_ID]), ToEntry(fields[RAW_NEW_MODE], fields[RAW_NEW_ID])));
+        }
+
+        return result;
+    }
+
+    /// <summary>The commits of the drive on the current branch, the newest first.</summary>
+    public async Task<List<DriveCommit>> GetDriveCommitsAsync()
+    {
+        var format = $"--format=%H%x09%(trailers:key={SERIES_TRAILER},valueonly,separator=%x2C)%x09%(trailers:key={UNDO_TRAILER},valueonly,separator=%x2C)";
+        var output = await RunAsync(readTimeout, CancellationToken.None, "git", "--no-optional-locks", "log", "--first-parent", "-n", $"{SEARCHED_COMMITS}", format, HEAD);
+        return
+        [
+            .. Encoding.UTF8.GetString(output).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(static line => line.Trim('\r').Split('\t'))
+                .Where(static fields => fields[1].Length > 0 || fields[^1].Length > 0)
+                .Select(static fields => new DriveCommit(fields[0], fields[^1].Length > 0 ? fields[^1] : null))
+        ];
+    }
+
+    /// <summary>Whether a commit is in the history of another one. False also when the repository does not have it.</summary>
+    public async Task<bool> IsAncestorAsync(string commit, string of)
+    {
+        if (await ResolveAsync(commit) is null)
+        {
+            return false;
+        }
+
+        var output = await RunAsync(quickTimeout, CancellationToken.None, "git", "--no-optional-locks", "rev-list", "--count", commit, $"^{of}");
+        return Encoding.ASCII.GetString(output).Trim() == "0";
+    }
+
+    /// <summary>
+    /// Makes a commit on top of another one, beside the branch, the index and the work tree, and asks the
+    /// <c>pre-commit</c> hook about it. Returns its id.
+    /// </summary>
+    public async Task<string> BuildCommitAsync(string parent, IEnumerable<Edit> edits, string message)
+    {
+        var identity = Encoding.UTF8.GetString(await RunAsync(quickTimeout, CancellationToken.None, "git", "var", "GIT_COMMITTER_IDENT")).Trim();
+        using var input = new MemoryStream();
+        Write($"commit {NEXT_REF}\nmark :1\nauthor {identity}\ncommitter {identity}\n");
+        WriteData(Encoding.UTF8.GetBytes(message));
+        Write($"from {parent}\n");
+        foreach (var edit in edits.OrderBy(static edit => edit.Entry is not null))
+        {
+            if (edit.Entry is not { } entry)
+            {
+                Write($"D {Quote(edit.Path)}\n");
+            }
+            else if (edit.Content is null)
+            {
+                Write($"M {entry.Mode} {entry.Id} {Quote(edit.Path)}\n");
+            }
+            else
+            {
+                Write($"M {entry.Mode} inline {Quote(edit.Path)}\n");
+                WriteData(edit.Content);
+            }
+        }
+
+        Write("\nget-mark :1\ndone\n");
+        var output = await RunAsync(readTimeout, CancellationToken.None, input.ToArray(), "git", "fast-import", "--quiet", "--force", "--done", "--date-format=raw");
+        var commit = Encoding.ASCII.GetString(output).Trim();
+        _ = await RunAsync(findTimeout, CancellationToken.None, "git", "-c", $"alias.check-names={CHECK_SCRIPT.ReplaceLineEndings("\n")}", "check-names", commit);
+        return commit;
+
+        void Write(string text)
+        {
+            input.Write(Encoding.UTF8.GetBytes(text));
+        }
+
+        void WriteData(byte[] data)
+        {
+            Write($"data {data.Length}\n");
+            input.Write(data);
+            Write("\n");
+        }
+    }
+
+    /// <summary>
+    /// Moves the branch, the index and the work tree to a commit made on top of the current one. Git refuses it when
+    /// another writer holds the index or has committed since, and when it would overwrite something. What others have
+    /// staged stays staged.
+    /// </summary>
+    public async Task FastForwardAsync(string commit)
+    {
+        _ = await RunAsync(readTimeout, CancellationToken.None, "git", "merge", "--ff-only", "--quiet", "--no-stat", "--no-autostash", "--no-verify-signatures", commit);
+    }
+
+    /// <summary>Runs a command of the settings in the repository.</summary>
+    public async Task RunCommandAsync(string[] command, CancellationToken cancellation)
+    {
+        _ = await RunAsync(findTimeout, cancellation, command);
+    }
+
+    /// <summary>The contents of blobs, by their ids.</summary>
+    public async Task<Dictionary<string, byte[]>> ReadBlobsAsync(string[] ids)
+    {
+        var result = new Dictionary<string, byte[]>(ids.Length);
+        await ReadBlobsAsync(ids, (id, body) => result[id] = body);
+        return result;
+    }
+
     public void Dispose()
     {
         StopCat();
@@ -133,12 +299,29 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
         return UInt128.Parse(id.AsSpan(0, HEXADECIMAL_DIGITS_IN_ID), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
     }
 
+    private static TreeEntry? ToEntry(string mode, string id)
+    {
+        return id.All(static digit => digit == '0') ? null : new TreeEntry(mode, id);
+    }
+
+    // The path form of git fast-import. Everything but these three stands for itself between quotes.
+    private static string Quote(string path)
+    {
+        return $"\"{path.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n")}\"";
+    }
+
     private async Task<Dictionary<string, (string Key, long Size)>> ReadKeysAsync(string[] ids)
     {
         var result = new Dictionary<string, (string Key, long Size)>(ids.Length);
+        await ReadBlobsAsync(ids, (id, body) => result[id] = AnnexKey.FromBlob(body) is { } key ? (key, AnnexKey.GetSize(key) ?? 0) : (AnnexKey.GIT_PREFIX + id, body.Length));
+        return result;
+    }
+
+    private async Task ReadBlobsAsync(string[] ids, Action<string, byte[]> take)
+    {
         if (ids.Length == 0)
         {
-            return result;
+            return;
         }
 
         using var process = Start(["git", "--no-optional-locks", "cat-file", "--batch", "--buffer"]);
@@ -159,12 +342,15 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
                 throw new InvalidDataException($"git cat-file answered '{string.Join(' ', header)}' for {id}");
             }
 
-            result[id] = AnnexKey.FromBlob(body) is { } key ? (key, AnnexKey.GetSize(key) ?? 0) : (AnnexKey.GIT_PREFIX + id, body.Length);
+            take(id, body);
         }
 
         await feed;
         await process.WaitForExitAsync();
-        return process.ExitCode == 0 ? result : throw new InvalidOperationException($"git cat-file: {await error}");
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"git cat-file: {await error}");
+        }
     }
 
     private async Task<(string[] Header, byte[] Body)> CatAsync(string name)
@@ -262,13 +448,18 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
         }
     }
 
-    private async Task<byte[]> RunAsync(TimeSpan timeout, CancellationToken cancellation, params string[] command)
+    private Task<byte[]> RunAsync(TimeSpan timeout, CancellationToken cancellation, params string[] command)
+    {
+        return RunAsync(timeout, cancellation, [], command);
+    }
+
+    private async Task<byte[]> RunAsync(TimeSpan timeout, CancellationToken cancellation, byte[] input, params string[] command)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(timeout);
         var token = limit.Token;
         using var process = Start(command);
-        process.StandardInput.Close();
+        var feed = FeedAsync(process, input, token);
         try
         {
             var error = process.StandardError.ReadToEndAsync(token);
@@ -276,13 +467,38 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
             var copy = process.StandardOutput.BaseStream.CopyToAsync(output, token);
             await copy;
             await process.WaitForExitAsync(token);
-            return process.ExitCode == 0 ? output.ToArray() : throw new InvalidOperationException($"{string.Join(' ', command)} ended with {process.ExitCode}: {(await error).Replace("\0", "").Trim()}");
+            await feed;
+            return process.ExitCode == 0 ? output.ToArray() : throw new InvalidOperationException($"{GetShortName(command)} ended with {process.ExitCode}: {GetEnd((await error).Replace("\0", "").Trim())}");
         }
         catch (OperationCanceledException)
         {
             Kill(process);
             throw;
         }
+    }
+
+    private static async Task FeedAsync(Process process, byte[] input, CancellationToken cancellation)
+    {
+        try
+        {
+            await process.StandardInput.BaseStream.WriteAsync(input, cancellation);
+            process.StandardInput.Close();
+        }
+        catch (IOException)
+        {
+            // It ended before it read everything, and its exit code says why.
+        }
+    }
+
+    private static string GetEnd(string text)
+    {
+        return text.Length > MAXIMUM_ERROR_LENGTH ? text[^MAXIMUM_ERROR_LENGTH..] : text;
+    }
+
+    // A script in a command would hide what the error says.
+    private static string GetShortName(string[] command)
+    {
+        return string.Join(' ', command.Where(static part => !part.Contains('\n')));
     }
 
     private Process Start(string[] command)

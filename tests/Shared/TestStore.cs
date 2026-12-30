@@ -85,11 +85,25 @@ public sealed class TestStore : IDisposable
         return key;
     }
 
-    public void StageBlob(string path, byte[] content)
+    /// <summary>Stages a locked file, whose link knows the way from its folder to the objects.</summary>
+    public string AddLink(string path, byte[] content)
+    {
+        var key = GetKey(content);
+        StageBlob(path, Encoding.UTF8.GetBytes(GetLink(path, key)), "120000");
+        WriteObject(RemoteObjects, key, content);
+        return key;
+    }
+
+    public static string GetLink(string path, string key)
+    {
+        return $"{string.Concat(Enumerable.Repeat("../", path.Count(static character => character == '/')))}.git/annex/objects/aa/bb/{key}/{key}";
+    }
+
+    public void StageBlob(string path, byte[] content, string mode = "100644")
     {
         var id = Encoding.ASCII.GetString(Git(content, "hash-object", "-w", "--stdin")).Trim();
         // The list goes through the standard input, where no shell and no code page changes a name.
-        Git(Encoding.UTF8.GetBytes($"100644 {id}\t{path}\0"), "update-index", "-z", "--index-info");
+        Git(Encoding.UTF8.GetBytes($"{mode} {id}\t{path}\0"), "update-index", "-z", "--index-info");
     }
 
     public void Remove(string path)
@@ -100,7 +114,35 @@ public sealed class TestStore : IDisposable
     public string Commit()
     {
         Git("commit", "--quiet", "--message", "test");
-        return Encoding.ASCII.GetString(Git([], "rev-parse", "HEAD")).Trim();
+        return Head;
+    }
+
+    public string Head => Run("rev-parse", "HEAD").Trim();
+
+    /// <summary>The files of the current commit.</summary>
+    public string[] Files => [.. Run("ls-tree", "-r", "-z", "--name-only", "HEAD").Split('\0', StringSplitOptions.RemoveEmptyEntries)];
+
+    /// <summary>Puts the staged files into the work tree.</summary>
+    public void CheckOut()
+    {
+        Git("checkout-index", "--all", "--force");
+    }
+
+    /// <summary>Runs git in the repository and returns what it prints.</summary>
+    public string Run(params string[] arguments)
+    {
+        return Encoding.UTF8.GetString(Git([], arguments));
+    }
+
+    public void SetHook(string name, string script)
+    {
+        var path = Path.Combine(Repository, ".git", "hooks", name);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, $"#!/bin/sh\n{script}\n");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     public static string WriteObject(string objects, string key, byte[] content)
