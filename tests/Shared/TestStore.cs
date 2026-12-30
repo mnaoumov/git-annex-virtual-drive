@@ -27,6 +27,9 @@ public sealed class TestStore : IDisposable
         Git("config", "user.email", "test@example.com");
         Git("config", "core.autocrlf", "false");
         Git("config", "core.ignorecase", "false");
+
+        // An elevated run on Windows could make links, whose targets are too long there.
+        Git("config", "core.symlinks", OperatingSystem.IsWindows() ? "false" : "true");
         Git("config", "commit.gpgsign", "false");
     }
 
