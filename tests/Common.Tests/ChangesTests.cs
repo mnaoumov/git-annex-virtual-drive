@@ -217,10 +217,10 @@ public sealed class ChangesTests : IDisposable
     [Fact]
     public async Task AWriterThatComesInBetweenIsBuiltUpon()
     {
-        // The hook runs between the making and the landing of the commit.
+        // The hook runs between the making and the landing of the commit, and only once for the same changes.
         await LoadAsync();
         files.SetHook("pre-commit", """
-            test -f .git/came && exit 0
+            test -f .git/came && exit 1
             touch .git/came
             unset GIT_INDEX_FILE
             git commit --quiet --allow-empty --no-verify -m other

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 
 namespace GitAnnexVirtualDrive;
@@ -61,6 +62,13 @@ public static class Series
         return result;
     }
 
+    /// <summary>The same text for the same edits.</summary>
+    public static string GetSignature(IEnumerable<Edit> edits)
+    {
+        var lines = edits.Select(static edit => $"{edit.Path}\0{edit.Entry}").Order(StringComparer.Ordinal);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\0', lines))));
+    }
+
     /// <summary>What happened, for people: one change in full, of many the first ones.</summary>
     public static string GetMessage(string prefix, IReadOnlyCollection<JournalEntry> entries, int fileCount)
     {
@@ -70,7 +78,7 @@ public static class Series
             .ToArray();
         var subject = entries.Count(static entry => entry.Move is not null || entry.Delete is not null) == 1
             ? GetSubject(entries.First(static entry => entry.Move is not null || entry.Delete is not null))
-            : $"change the names of {fileCount} files in the drive";
+            : $"change the names of {fileCount} {(fileCount == 1 ? "file" : "files")} in the drive";
         var rest = lines.Length > LISTED_CHANGES ? $"\nand {lines.Length - LISTED_CHANGES} more" : "";
         return $"{prefix}{subject}\n\n{string.Join('\n', lines.Take(LISTED_CHANGES))}{rest}\n\n{Repository.SERIES_TRAILER}: {fileCount}\n";
     }

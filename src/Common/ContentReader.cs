@@ -133,6 +133,12 @@ public sealed class ContentReader(ContentSettings settings, Repository repositor
     private Task<byte[]> GetBlock(string key, long size, long block)
     {
         var id = (key, block);
+        if (blocks.TryGetValue(id, out var known) && known is { IsValueCreated: true, Value: { IsCompleted: true, IsCompletedSuccessfully: false } })
+        {
+            // Whoever saw it fail can ask again before the continuation below has forgotten it.
+            blocks.TryRemove(new KeyValuePair<(string, long), Lazy<Task<byte[]>>>(id, known));
+        }
+
         var entry = blocks.GetOrAdd(id, _ => new Lazy<Task<byte[]>>(() => LoadBlock(key, size, block)));
         if (!entry.IsValueCreated)
         {

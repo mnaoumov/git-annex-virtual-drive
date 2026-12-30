@@ -1,6 +1,6 @@
 # git-annex-virtual-drive
 
-A read-only Windows drive over a [git-annex](https://git-annex.branchable.com/) repository. It shows every file with its real name and size, also the ones whose content is on a NAS only, and reads the content when a program opens the file.
+A Windows drive over a [git-annex](https://git-annex.branchable.com/) repository. It shows every file with its real name and size, also the ones whose content is on a NAS only, and reads the content when a program opens the file. Names can change there too, and each series of changes becomes one commit that can be undone.
 
 The repository itself can hold no content at all, and it can be inside WSL.
 
@@ -12,7 +12,27 @@ The repository itself can hold no content at all, and it can be inside WSL.
 
 Each folder has the same paths. A file whose content is not on this machine has the cloud mark (the attributes `Offline` and `RecallOnDataAccess`), so Explorer does not read it for a thumbnail.
 
-The drive never writes. Every change to a name or to content is refused with "Access is denied". It runs no `git annex get`, and it opens the store for reading only.
+Content is never changed: writing to a file, replacing one and adding one are refused with "Access is denied". The drive runs no `git annex get`, and it opens the store for reading only. Names can change in `All` when the settings allow it.
+
+## Renaming, moving and deleting
+
+Without `changes` in the settings the drive is read-only. With it:
+
+1. **In `All` you can rename, move and delete files and folders, and make folders.** `Local` and `Outbox` stay read-only and follow.
+2. **No content is read, copied or hashed for it,** however many files there are. A delete removes the name only. The content stays in every store until you remove it there with git-annex itself.
+3. **A series becomes one commit.** It ends when no change came for `quietSeconds` (60), and when the drive is stopped.
+4. **Undo:** `git-annex-virtual-drive undo <settings.json>` takes back the last series with a new commit, and run again, the one before. With the id of a commit of the drive it undoes that one, an undo too. It refuses when one of the paths was changed again since.
+5. **Nothing is lost when the drive or the PC stops.** A change is on the disk, in `changes.jsonl` in the state folder, before the program that asked for it hears that it is done. The next start goes on from there.
+6. **Other writers in the repository are safe.** The commit is built beside the index and taken in with `git merge --ff-only`, so what others have staged or committed stays. When a new commit has a file where the drive moved one, the moved file gets another name, such as `name (2).txt`. A file that was deleted in the drive and changed by somebody else comes back.
+7. **The `pre-commit` hook of the repository judges each commit.** When it refuses, the changes stay pending, `status` says why, and it is tried again. Rename the file in question, and it goes on.
+
+What is refused:
+
+1. Changes of a file that waits outside the repository, or of a folder with one in it ("in use by another program").
+2. Changes under `readOnlyPaths`, and of the names of `fixedFolders` and the folders above them.
+3. Names that begin with `.git`, and names over 255 bytes, which are 127 Cyrillic letters.
+
+An emptied folder stays until you delete it, but git knows no empty folders, so only the drive shows it. An unlocked file is taken out of the old path and checked out at the new one, as `git merge` does it.
 
 ## How it stays fresh
 
@@ -26,7 +46,7 @@ Open windows are told about each change.
 
 1. Windows 10 or later, x64, with the .NET 10 runtime.
 2. WinFsp 2.2 or later: `winget install WinFsp.WinFsp`.
-3. A git-annex repository, on this machine or in WSL. Locked and unlocked files both work.
+3. A git-annex repository, on this machine or in WSL, with git 2.38 or later. Locked and unlocked files both work.
 4. A store with the whole content that this machine sees as a folder, such as a bare repository on a network share. Its objects are found by the lower-case hash folders of a bare repository.
 
 ## Use
@@ -35,7 +55,8 @@ Open windows are told about each change.
 2. Copy `settings.example.json` and change it. Its comments explain each setting. An unknown setting is an error.
 3. Show the drive: `git-annex-virtual-drive mount <settings.json>`. It runs until it is stopped.
 4. Ask it for its state, as JSON: `git-annex-virtual-drive status <settings.json>`.
-5. Stop it: `git-annex-virtual-drive stop <settings.json>`.
+5. Stop it: `git-annex-virtual-drive stop <settings.json>`. Pending changes are committed first.
+6. Undo the last series of changes: `git-annex-virtual-drive undo <settings.json>`.
 
 Exit codes: 0 done, 1 failed, 2 wrong usage, 3 no such drive is running.
 

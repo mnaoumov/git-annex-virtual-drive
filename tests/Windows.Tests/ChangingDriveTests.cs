@@ -5,6 +5,7 @@ using System.Text.Json;
 namespace GitAnnexVirtualDrive.Tests;
 
 /// <summary>Renames, moves and deletes as programs ask for them, through a mounted drive.</summary>
+[Collection(RunningDrive.COLLECTION)]
 public sealed class ChangingDriveTests : IDisposable
 {
     private const uint SHELL_MOVE = 1;

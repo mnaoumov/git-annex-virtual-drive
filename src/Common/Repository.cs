@@ -182,8 +182,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
     }
 
     /// <summary>
-    /// Makes a commit on top of another one, beside the branch, the index and the work tree, and asks the
-    /// <c>pre-commit</c> hook about it. Returns its id.
+    /// Makes a commit on top of another one, beside the branch, the index and the work tree. Returns its id.
     /// </summary>
     public async Task<string> BuildCommitAsync(string parent, IEnumerable<Edit> edits, string message)
     {
@@ -211,9 +210,7 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
 
         Write("\nget-mark :1\ndone\n");
         var output = await RunAsync(readTimeout, CancellationToken.None, input.ToArray(), "git", "fast-import", "--quiet", "--force", "--done", "--date-format=raw");
-        var commit = Encoding.ASCII.GetString(output).Trim();
-        _ = await RunAsync(findTimeout, CancellationToken.None, "git", "-c", $"alias.check-names={CHECK_SCRIPT.ReplaceLineEndings("\n")}", "check-names", commit);
-        return commit;
+        return Encoding.ASCII.GetString(output).Trim();
 
         void Write(string text)
         {
@@ -226,6 +223,12 @@ public sealed class Repository(RepositorySettings settings) : IDisposable
             input.Write(data);
             Write("\n");
         }
+    }
+
+    /// <summary>Asks the <c>pre-commit</c> hook of the repository about a commit. Throws when it refuses.</summary>
+    public async Task CheckCommitAsync(string commit)
+    {
+        _ = await RunAsync(findTimeout, CancellationToken.None, "git", "-c", $"alias.check-names={CHECK_SCRIPT.ReplaceLineEndings("\n")}", "check-names", commit);
     }
 
     /// <summary>

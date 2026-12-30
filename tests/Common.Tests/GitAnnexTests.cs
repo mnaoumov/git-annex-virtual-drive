@@ -16,6 +16,8 @@ public sealed class GitAnnexTests
         git -C "$root/remote" annex init remote >&2
         git init --quiet "$root/repository"
         cd "$root/repository"
+        git config user.name Test
+        git config user.email test@example.com
         git annex init here >&2
         git annex numcopies 2 >&2
         git remote add remote "$root/remote"
@@ -31,7 +33,54 @@ public sealed class GitAnnexTests
         """;
 
     [Fact]
-    public async Task ReadsARealRepository()
+    public Task ReadsARealRepository()
+    {
+        return WithStoreAsync(null, async (store, _) =>
+        {
+            await store.RefreshAsync(TestContext.Current.CancellationToken);
+            await store.WaitForCopiesAsync();
+            var status = store.GetStatus();
+            Assert.Null(status.CopiesError);
+            Assert.NotNull(status.CopiesAskedAt);
+            Assert.Equal(3, status.Files);
+            Assert.True(store.Tree.FindShown("alone.txt")!.IsIn(View.Outbox));
+            Assert.Equal(1, status.OutboxFiles);
+            foreach (var (path, content) in new[] { ("folder/глибше/one two.txt", "one content"), ("unlocked.txt", "second") })
+            {
+                var node = store.Tree.FindShown(path)!;
+                var data = await store.Content.ReadRemoteAsync(node.Key!, node.Size, 0, int.MaxValue);
+                Assert.Equal(content, System.Text.Encoding.UTF8.GetString(data));
+            }
+        });
+    }
+
+    [Fact]
+    public Task ChangesARealRepository()
+    {
+        return WithStoreAsync(new ChangeSettings(), async (store, run) =>
+        {
+            var changes = store.Changes!;
+            var folder = store.Tree.FindShown("folder")!;
+            Assert.Equal(ChangeResult.Done, changes.Move(store.Tree.FindShown("folder/глибше/one two.txt")!, store.Tree.Root, "one \"2\" 'х'.txt"));
+            Assert.Equal(ChangeResult.Done, changes.Move(store.Tree.FindShown("unlocked.txt")!, folder, "unlocked.txt"));
+            Assert.Equal(ChangeResult.Done, changes.Delete(store.Tree.FindShown("alone.txt")!));
+            await store.FinishAsync();
+            Assert.Null(store.GetStatus().Changes!.Error);
+
+            // git-annex finds the content at the new paths, and nothing is left to commit.
+            Assert.Equal("one content|second||1", await run("""
+                printf '%s|%s|%s|%s' "$(cat one*)" "$(cat folder/unlocked.txt)" "$(git status --porcelain)" "$(git annex unused | grep -c SHA256E)"
+                """));
+            Assert.Equal("folder/unlocked.txt\none \"2\" 'х'.txt\n", await run("git -c core.quotepath=false annex find --in=here --format='${file}\\n' | sort"));
+
+            await store.UndoAsync(null);
+            Assert.Equal("one content|only here|second|", await run("""
+                printf '%s|%s|%s|%s' "$(cat 'folder/глибше/one two.txt')" "$(cat alone.txt)" "$(cat unlocked.txt)" "$(git status --porcelain)"
+                """));
+        });
+    }
+
+    private static async Task WithStoreAsync(ChangeSettings? changes, Func<Store, Func<string, Task<string>>, Task> test)
     {
         string[] prefix = OperatingSystem.IsWindows() ? ["wsl.exe", "--exec"] : [];
         var cancellation = TestContext.Current.CancellationToken;
@@ -52,24 +101,12 @@ public sealed class GitAnnexTests
                 Repository = OperatingSystem.IsWindows()
                     ? new RepositorySettings { CommandPrefix = ["wsl.exe", "--cd", $"{root}/repository", "--exec"] }
                     : new RepositorySettings { Folder = $"{root}/repository" },
-                Content = new ContentSettings { RemoteObjects = Path.Combine(shown, "remote", "annex", "objects") }
+                Content = new ContentSettings { RemoteObjects = Path.Combine(shown, "remote", "annex", "objects") },
+                Changes = changes
             };
             using var store = new Store(settings, static name => name, new List<string>().Add);
             await store.LoadAsync(cancellation);
-            await store.RefreshAsync(cancellation);
-            await store.WaitForCopiesAsync();
-            var status = store.GetStatus();
-            Assert.Null(status.CopiesError);
-            Assert.NotNull(status.CopiesAskedAt);
-            Assert.Equal(3, status.Files);
-            Assert.True(store.Tree.FindShown("alone.txt")!.IsIn(View.Outbox));
-            Assert.Equal(1, status.OutboxFiles);
-            foreach (var (path, content) in new[] { ("folder/глибше/one two.txt", "one content"), ("unlocked.txt", "second") })
-            {
-                var node = store.Tree.FindShown(path)!;
-                var data = await store.Content.ReadRemoteAsync(node.Key!, node.Size, 0, int.MaxValue);
-                Assert.Equal(content, System.Text.Encoding.UTF8.GetString(data));
-            }
+            await test(store, script => RunAsync([.. prefix, "bash", "-c", $"cd \"$1\"/repository\n{script}", "check", root]));
         }
         finally
         {

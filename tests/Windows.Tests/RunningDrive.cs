@@ -7,6 +7,9 @@ namespace GitAnnexVirtualDrive.Tests;
 /// <summary>The real program in its own process, over a throwaway repository, on a free drive letter.</summary>
 public sealed class RunningDrive : IDisposable
 {
+    /// <summary>Tests with a drive run one after another, or two would take the same free letter.</summary>
+    public const string COLLECTION = "drive";
+
     private const string LETTERS = "ZYXWVUTSRQPONMLKJIH";
     private const int EXIT_MILLISECONDS = 30000;
     private static readonly TimeSpan limit = TimeSpan.FromSeconds(60);

@@ -28,7 +28,7 @@ public sealed class Changes : IDisposable
     private const string AFTER_COMMIT_FILE = "after-commit.txt";
     private const string GIT_NAME = ".git";
     private const int MAXIMUM_NAME_BYTES = 255;
-    private const int ATTEMPTS = 3;
+    private const int ATTEMPTS = 5;
     private const int LANDING_ATTEMPTS = 10;
     private const int COMMIT_ID_LENGTH = 40;
     private static readonly TimeSpan landingPause = TimeSpan.FromSeconds(2);
@@ -49,6 +49,7 @@ public sealed class Changes : IDisposable
     private string? error;
     private string? afterCommitError;
     private string? lastCommit;
+    private string? approved;
     private Task afterCommitTask = Task.CompletedTask;
 
     public Changes(ChangeSettings settings, string stateFolder, Repository repository, Tree tree, Action<string> log)
@@ -329,7 +330,7 @@ public sealed class Changes : IDisposable
         {
             var head = getHead();
             var edits = await Series.GetUndoAsync(repository, head, target);
-            var id = await repository.BuildCommitAsync(head, edits, Series.GetUndoMessage(settings.MessagePrefix, target));
+            var id = await BuildAsync(head, edits, Series.GetUndoMessage(settings.MessagePrefix, target));
             Mark(new Landing(id, head, null, 0, []));
             if (await LandAsync(refresh))
             {
@@ -484,9 +485,24 @@ public sealed class Changes : IDisposable
         }
 
         var edits = await Series.GetEditsAsync(repository, head, changes);
-        var commit = await repository.BuildCommitAsync(head, edits, Series.GetMessage(settings.MessagePrefix, entries, changes.Length));
+        var commit = await BuildAsync(head, edits, Series.GetMessage(settings.MessagePrefix, entries, changes.Length));
         Mark(new Landing(commit, head, changes, entries.Length, folders));
         return true;
+    }
+
+    // The hook can take long. When another writer came in between, the same edits are not judged again, or a busy
+    // writer would always be first.
+    private async Task<string> BuildAsync(string head, List<Edit> edits, string message)
+    {
+        var commit = await repository.BuildCommitAsync(head, edits, message);
+        var signature = Series.GetSignature(edits);
+        if (signature != approved)
+        {
+            await repository.CheckCommitAsync(commit);
+            approved = signature;
+        }
+
+        return commit;
     }
 
     // From here on a commit can land without this program, so the journal has to know it.
