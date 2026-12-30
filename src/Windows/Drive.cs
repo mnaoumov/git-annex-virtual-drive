@@ -10,9 +10,10 @@ using FileInfo = Fsp.Interop.FileInfo;
 namespace GitAnnexVirtualDrive.Windows;
 
 /// <summary>
-/// The file system: the folders All, Local and Outbox over one tree. Whatever would change something is refused with an error.
+/// The file system: the folders All, Local and Outbox over one tree. In All, names can change when the settings allow it.
+/// Everything else that would change something is refused with an error.
 /// </summary>
-public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string> log) : FileSystemBase
+public sealed class Drive(Store store, Settings settings, Action<string> log) : FileSystemBase
 {
     private const uint FILE_WRITE_DATA = 0x2;
     private const uint FILE_APPEND_DATA = 0x4;
@@ -20,6 +21,7 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
     private const uint FILE_DELETE_CHILD = 0x40;
     private const uint FILE_WRITE_ATTRIBUTES = 0x100;
     private const uint DELETE = 0x10000;
+    private const uint ADDING_ACCESS = FILE_WRITE_DATA | FILE_APPEND_DATA;
     private const uint WRITE_DAC = 0x40000;
     private const uint WRITE_OWNER = 0x80000;
     private const uint CHANGING_ACCESS = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER;
@@ -36,6 +38,11 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
     private const int VIEW_COUNT = 4;
 
     private static readonly byte[] readOnly = GetDescriptor("O:SYG:SYD:P(A;;FRFX;;;WD)");
+
+    // FRFX, and DELETE. A folder also takes new names, whether its own name is fixed or not.
+    private static readonly byte[] movable = GetDescriptor("O:SYG:SYD:P(A;;0x1300a9;;;WD)");
+    private static readonly byte[] openFolder = GetDescriptor("O:SYG:SYD:P(A;;0x1200af;;;WD)");
+    private static readonly byte[] movableFolder = GetDescriptor("O:SYG:SYD:P(A;;0x1300af;;;WD)");
     private static readonly View[] views = [View.All, View.Local, View.Outbox];
 
     private readonly DateTime startedAt = DateTime.UtcNow;
@@ -144,7 +151,7 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
         attributes = 0;
         lock (store.Tree.Gate)
         {
-            var status = Resolve(fileName, out _, out var node);
+            var status = Resolve(fileName, out var view, out var node);
             if (status != STATUS_SUCCESS)
             {
                 return status;
@@ -153,7 +160,7 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
             attributes = GetAttributes(node);
             if (descriptor is not null)
             {
-                descriptor = readOnly;
+                descriptor = GetSecurity(view, node);
             }
 
             return STATUS_SUCCESS;
@@ -164,7 +171,7 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
     {
         fileNode = fileHandle = normalized = null!;
         info = default;
-        if ((access & CHANGING_ACCESS) != 0 || (options & FILE_DELETE_ON_CLOSE) != 0)
+        if ((options & FILE_DELETE_ON_CLOSE) != 0)
         {
             return STATUS_ACCESS_DENIED;
         }
@@ -175,6 +182,11 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
             if (status != STATUS_SUCCESS)
             {
                 return status;
+            }
+
+            if ((access & CHANGING_ACCESS & ~GetChangingAccess(view, node)) != 0)
+            {
+                return STATUS_ACCESS_DENIED;
             }
 
             // What the file is now is kept for the whole time it is open, whatever a new commit says.
@@ -246,7 +258,12 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
 
     public override int GetSecurity(object fileNode, object fileHandle, ref byte[] descriptor)
     {
-        descriptor = readOnly;
+        var handle = (Handle) fileHandle;
+        lock (store.Tree.Gate)
+        {
+            descriptor = GetSecurity(handle.View, handle.Node);
+        }
+
         return STATUS_SUCCESS;
     }
 
@@ -311,17 +328,106 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
         }
     }
 
-    // Everything below would change something. The security descriptor stops most programs before they come here.
-
-    public override int SetVolumeLabel(string label, out VolumeInfo info)
+    public override int CanDelete(object fileNode, object fileHandle, string fileName)
     {
-        info = default;
-        return STATUS_ACCESS_DENIED;
+        var handle = (Handle) fileHandle;
+        lock (store.Tree.Gate)
+        {
+            return handle is { View: View.All, Node: not null } && store.Changes is { } changes ? ToStatus(changes.CheckDelete(handle.Node)) : STATUS_ACCESS_DENIED;
+        }
     }
 
+    // A delete happens when the last handle closes, where no error can be told any more. A file that cannot be deleted
+    // then stays, and the log says why.
+    public override void Cleanup(object fileNode, object fileHandle, string fileName, uint flags)
+    {
+        var handle = (Handle) fileHandle;
+        if ((flags & CleanupDelete) == 0 || handle is not { View: View.All, Node: not null } || store.Changes is not { } changes)
+        {
+            return;
+        }
+
+        lock (store.Tree.Gate)
+        {
+            var path = handle.Node.GetPath('/');
+            var result = changes.Delete(handle.Node);
+            if (result != ChangeResult.Done)
+            {
+                log($"delete: {path}: {result}");
+            }
+        }
+    }
+
+    public override int Rename(object fileNode, object fileHandle, string fileName, string newFileName, bool isReplacing)
+    {
+        var handle = (Handle) fileHandle;
+        var slash = newFileName.LastIndexOf('\\');
+        lock (store.Tree.Gate)
+        {
+            if (handle is not { View: View.All, Node: not null } || store.Changes is not { } changes)
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            var status = Resolve(newFileName[..slash], out var view, out var folder);
+            if (status != STATUS_SUCCESS)
+            {
+                return status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_OBJECT_PATH_NOT_FOUND : status;
+            }
+
+            if (view != View.All || folder is not { IsFolder: true })
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            // An old file is never replaced, whatever the program asks for.
+            var result = changes.Move(handle.Node, folder, newFileName[(slash + 1)..]);
+            return result == ChangeResult.Exists && isReplacing ? STATUS_ACCESS_DENIED : ToStatus(result);
+        }
+    }
+
+    /// <summary>Makes a folder. New files are refused: they come into the repository in another way.</summary>
     public override int Create(string fileName, uint options, uint access, uint attributes, byte[] descriptor, ulong allocation, out object fileNode, out object fileHandle, out FileInfo info, out string normalized)
     {
         fileNode = fileHandle = normalized = null!;
+        info = default;
+        if ((options & FILE_DIRECTORY_FILE) == 0 || (options & FILE_DELETE_ON_CLOSE) != 0 || store.Changes is not { } changes)
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        var slash = fileName.LastIndexOf('\\');
+        lock (store.Tree.Gate)
+        {
+            var status = Resolve(fileName[..slash], out var view, out var parent);
+            if (status != STATUS_SUCCESS)
+            {
+                return status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_OBJECT_PATH_NOT_FOUND : status;
+            }
+
+            if (view != View.All || parent is not { IsFolder: true })
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            var result = changes.MakeFolder(parent, fileName[(slash + 1)..]);
+            if (result != ChangeResult.Done)
+            {
+                return ToStatus(result);
+            }
+
+            _ = Resolve(fileName, out _, out var node);
+            fileHandle = new Handle { View = view, Node = node };
+            normalized = GetShownPath(View.All, node!);
+            info = GetInfo(view, node);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    // Everything below would change something else than a name. The security descriptor stops most programs before.
+
+    public override int SetVolumeLabel(string label, out VolumeInfo info)
+    {
         info = default;
         return STATUS_ACCESS_DENIED;
     }
@@ -351,19 +457,55 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
         return STATUS_ACCESS_DENIED;
     }
 
-    public override int CanDelete(object fileNode, object fileHandle, string fileName)
-    {
-        return STATUS_ACCESS_DENIED;
-    }
-
-    public override int Rename(object fileNode, object fileHandle, string fileName, string newFileName, bool isReplacing)
-    {
-        return STATUS_ACCESS_DENIED;
-    }
-
     public override int SetSecurity(object fileNode, object fileHandle, AccessControlSections sections, byte[] descriptor)
     {
         return STATUS_ACCESS_DENIED;
+    }
+
+    private static int ToStatus(ChangeResult result)
+    {
+        return result switch
+        {
+            ChangeResult.Done => STATUS_SUCCESS,
+            ChangeResult.NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
+            ChangeResult.Exists => STATUS_OBJECT_NAME_COLLISION,
+            ChangeResult.InvalidName => STATUS_OBJECT_NAME_INVALID,
+            ChangeResult.NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+
+            // "In use by another program", which is what it is: the file is still being stored.
+            ChangeResult.Waiting => STATUS_SHARING_VIOLATION,
+            ChangeResult.Failed => STATUS_UNEXPECTED_IO_ERROR,
+            _ => STATUS_ACCESS_DENIED
+        };
+    }
+
+    // What of the changing access a program can get. The descriptors say the same.
+    private uint GetChangingAccess(View? view, Node? node)
+    {
+        if (view != View.All || node is null || store.Changes is not { } changes)
+        {
+            return 0;
+        }
+
+        var path = node.GetRepositoryPath();
+        if (node.Parent is not null && changes.IsReadOnly(path))
+        {
+            return 0;
+        }
+
+        var isMovable = node.Parent is not null && !changes.IsFixed(path);
+        return (isMovable ? DELETE : 0) | (node.IsFolder ? ADDING_ACCESS : 0);
+    }
+
+    private byte[] GetSecurity(View? view, Node? node)
+    {
+        return GetChangingAccess(view, node) switch
+        {
+            DELETE => movable,
+            ADDING_ACCESS => openFolder,
+            DELETE | ADDING_ACCESS => movableFolder,
+            _ => readOnly
+        };
     }
 
     private async Task ReadRemoteAsync(Handle handle, string key, IntPtr buffer, long start, int length, bool isSequential, ulong hint)
@@ -493,6 +635,12 @@ public sealed class ReadOnlyDrive(Store store, Settings settings, Action<string>
 
     private void AddNotification(Node node, View view, TreeChange change)
     {
+        // The system tells everybody about a change that it asked for itself, but knows only the folder All of it.
+        if (store.Tree.IsChanging && view == View.All)
+        {
+            return;
+        }
+
         if (notifications.Count >= MAXIMUM_NOTIFICATIONS)
         {
             // Nobody follows that many. An open window shows them when it is opened again.

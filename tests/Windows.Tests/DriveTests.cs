@@ -6,6 +6,7 @@ using System.Text.Json;
 
 namespace GitAnnexVirtualDrive.Tests;
 
+[Collection(RunningDrive.COLLECTION)]
 public sealed class DriveTests : IDisposable
 {
     private const int LARGE = (2 * 1024 * 1024) + 777;

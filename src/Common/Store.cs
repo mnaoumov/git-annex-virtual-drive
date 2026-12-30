@@ -37,12 +37,14 @@ public sealed record StoreStatus
 
     /// <summary>Paths that are not shown, because another name in their folder is the same to Windows.</summary>
     public string[] HiddenPaths { get; init; } = [];
+
+    /// <summary>The drive's own changes. Null for a read-only drive.</summary>
+    public ChangesStatus? Changes { get; init; }
 }
 
-/// <summary>Keeps the names and their states fresh, by itself and without a write to any store.</summary>
+/// <summary>Keeps the names and their states fresh by itself. Only <see cref="Changes"/> writes to the repository.</summary>
 public sealed class Store : IDisposable
 {
-    private const string HEAD = "HEAD";
     private const string ANNEX_BRANCH = "refs/heads/git-annex";
     private const string STATE_FILE = "copies.json";
     private const int MINUTES_AFTER_ERROR = 5;
@@ -55,6 +57,7 @@ public sealed class Store : IDisposable
     private readonly List<FileSystemWatcher> watchers = [];
     private readonly Dictionary<string, WaitingFile> waiting = [];
     private readonly HashSet<string> hiddenWaiting = [];
+    private readonly SemaphoreSlim repositoryGate = new(1);
     private string? head;
     private CopiesAnswer? copies;
     private DateTime copiesTriedAt;
@@ -73,6 +76,11 @@ public sealed class Store : IDisposable
         repository = new Repository(settings.Repository);
         Content = new ContentReader(settings.Content, repository);
         Tree = new Tree(toShownName, Content.IsKept);
+        if (settings.Changes is not null)
+        {
+            Directory.CreateDirectory(settings.StateFolder);
+            Changes = new Changes(settings.Changes, settings.StateFolder, repository, Tree, log);
+        }
     }
 
     /// <summary>What an answer about missing copies was, for which state of the repository.</summary>
@@ -82,6 +90,9 @@ public sealed class Store : IDisposable
 
     public Tree Tree { get; }
 
+    /// <summary>Changes the names, or null when the drive is read-only.</summary>
+    public Changes? Changes { get; }
+
     /// <summary>Called after each look at the repository, outside the gate.</summary>
     public Action? Refreshed { get; set; }
 
@@ -90,6 +101,11 @@ public sealed class Store : IDisposable
     {
         Directory.CreateDirectory(settings.StateFolder);
         ScanLocal();
+        if (Changes is not null)
+        {
+            await Changes.RecoverAsync(cancellation);
+        }
+
         var now = await ResolveHeadAsync();
         copies = ReadAnswer();
 
@@ -109,6 +125,8 @@ public sealed class Store : IDisposable
 
         head = start;
         await RefreshNamesAsync();
+        Changes?.Replay();
+        RefreshWaiting();
         refreshedAt = DateTime.UtcNow;
         log($"loaded {Tree.FileCount} files at {head}");
     }
@@ -132,14 +150,62 @@ public sealed class Store : IDisposable
         }
 
         await copiesTask;
+        await (Changes?.WaitForAfterCommitAsync() ?? Task.CompletedTask);
+    }
+
+    /// <summary>Commits what is pending, for a drive that stops. What fails now stays in the journal for the next start.</summary>
+    public async Task FinishAsync()
+    {
+        if (Changes is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await CommitChangesAsync();
+        }
+        catch (Exception e)
+        {
+            log($"changes: kept for the next start: {e.Message}");
+        }
+    }
+
+    /// <summary>Undoes a commit of the drive, or its last series. Pending changes are committed first, so they are the last one.</summary>
+    public async Task<string> UndoAsync(string? commit)
+    {
+        if (Changes is null || head is null)
+        {
+            throw new InvalidOperationException(Changes is null ? "The drive is read-only." : "The drive is not loaded yet.");
+        }
+
+        await CommitChangesAsync();
+        await repositoryGate.WaitAsync();
+        try
+        {
+            await RefreshNamesAsync();
+            return await Changes.UndoAsync(commit, () => head!, RefreshNamesAsync);
+        }
+        finally
+        {
+            repositoryGate.Release();
+        }
     }
 
     /// <summary>One look at the repository, the waiting folder and the local stores.</summary>
     public async Task RefreshAsync(CancellationToken cancellation)
     {
+        await repositoryGate.WaitAsync(cancellation);
         try
         {
             await RefreshNamesAsync();
+            RefreshWaiting();
+            if (Changes is not null)
+            {
+                await Changes.CommitAsync(isForced: false, () => head!, RefreshNamesAsync);
+                Changes.RunAfterCommit(cancellation);
+            }
+
             await StartCopiesQueryAsync(cancellation);
             refreshedAt = DateTime.UtcNow;
             SetError(ref refreshError, null, "refresh");
@@ -147,6 +213,10 @@ public sealed class Store : IDisposable
         catch (Exception e)
         {
             SetError(ref refreshError, e.Message, "refresh");
+        }
+        finally
+        {
+            repositoryGate.Release();
         }
 
         var sinceScan = DateTime.UtcNow - localScannedAt;
@@ -184,7 +254,8 @@ public sealed class Store : IDisposable
                 CopiesError = copiesError,
                 IsRemotePaused = Content.IsRemotePaused,
                 RemoteBytes = Content.RemoteBytes,
-                HiddenPaths = [.. Tree.Collisions, .. hiddenWaiting]
+                HiddenPaths = [.. Tree.Collisions, .. hiddenWaiting],
+                Changes = Changes?.GetStatus()
             };
         }
     }
@@ -196,17 +267,38 @@ public sealed class Store : IDisposable
             watcher.Dispose();
         }
 
+        Changes?.Dispose();
         repository.Dispose();
+        repositoryGate.Dispose();
+    }
+
+    private async Task CommitChangesAsync()
+    {
+        await repositoryGate.WaitAsync();
+        try
+        {
+            await RefreshNamesAsync();
+            await Changes!.CommitAsync(isForced: true, () => head!, RefreshNamesAsync);
+        }
+        finally
+        {
+            repositoryGate.Release();
+        }
     }
 
     private async Task<string> ResolveHeadAsync()
     {
-        return await repository.ResolveAsync(HEAD) ?? throw new InvalidOperationException("The repository has no commit.");
+        return await repository.ResolveAsync(Repository.HEAD) ?? throw new InvalidOperationException("The repository has no commit.");
     }
 
     private async Task RefreshNamesAsync()
     {
         var now = await ResolveHeadAsync();
+        if (now != head && Changes is not null && await Changes.SettleAsync(now) is { } settled)
+        {
+            head = settled;
+        }
+
         if (now != head)
         {
             var changes = await repository.GetChangesAsync(head!, now);
@@ -218,8 +310,6 @@ public sealed class Store : IDisposable
 
             log($"{changes.Count} changed paths up to {now}");
         }
-
-        RefreshWaiting();
     }
 
     // A key that some file had already keeps its state, so a rename changes nothing. A new key lacks copies until

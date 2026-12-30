@@ -31,5 +31,18 @@
     // Files that are not in the repository yet, each at its final path. Leave it out when there is no such folder.
     "waitingFolder": "C:\\annex-outbox",
     "ignoredNames": ["desktop.ini", "Thumbs.db", ".DS_Store"]
+  },
+
+  // Renames, moves and deletes in All. Leave it out for a read-only drive. All paths are paths in the repository.
+  "changes": {
+    // After this long without a change, the changes since the last commit become one commit.
+    "quietSeconds": 60,
+    "messagePrefix": "",
+    // These stay as they are, with everything in them.
+    "readOnlyPaths": [".gitattributes"],
+    // These folders keep their place, but what is in them can change.
+    "fixedFolders": ["inbox"],
+    // Runs in the repository after a commit of the drive. It is tried again until it works.
+    "afterCommit": ["git", "annex", "sync", "--no-content"]
   }
 }
