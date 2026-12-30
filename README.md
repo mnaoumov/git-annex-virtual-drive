@@ -4,13 +4,17 @@ A Windows drive over a [git-annex](https://git-annex.branchable.com/) repository
 
 The repository itself can hold no content at all, and it can be inside WSL.
 
+![Four files of the drive in Explorer. Three have the offline mark, because their content is not on this machine](images/explorer.png)
+
+Here only the content of `fjord.jpg` is on this machine. The other three have Explorer's offline mark, the small box.
+
 ## What the drive shows
 
 1. `All`: every file of the current commit, and the files that wait to be added.
 2. `Local`: the files whose content is on this machine.
 3. `Outbox`: the files that lack copies, and the files that wait to be added.
 
-Each folder has the same paths. A file whose content is not on this machine has the cloud mark (the attributes `Offline` and `RecallOnDataAccess`), so Explorer does not read it for a thumbnail.
+Each folder has the same paths. A file whose content is not on this machine has the attributes `Offline` and `RecallOnDataAccess`. Explorer shows them as the offline mark, and it does not read the file for a thumbnail.
 
 Content is never changed: writing to a file, replacing one and adding one are refused with "Access is denied". The drive runs no `git annex get`, and it opens the store for reading only. Names can change in `All` when the settings allow it.
 
@@ -44,7 +48,7 @@ Open windows are told about each change.
 
 ## Requirements
 
-1. Windows 10 or later, x64, with the .NET 10 runtime.
+1. Windows 10 or later, x64, with the .NET 10 runtime. There is no ready-made download yet, so you also need the .NET SDK, 10 or later, to build it.
 2. WinFsp 2.2 or later: `winget install WinFsp.WinFsp`.
 3. A git-annex repository, on this machine or in WSL, with git 2.38 or later. Locked and unlocked files both work.
 4. A store with the whole content that this machine sees as a folder, such as a bare repository on a network share. Its objects are found by the lower-case hash folders of a bare repository.
@@ -60,7 +64,7 @@ Open windows are told about each change.
 
 Exit codes: 0 done, 1 failed, 2 wrong usage, 3 no such drive is running.
 
-Start it without elevation. Windows shows a drive letter of an elevated program to elevated programs only.
+Start it without elevation. Windows keeps drive letters apart for elevated programs: they do not see the drive of a program that is not elevated, and the other way round.
 
 ## Good to know
 
@@ -80,6 +84,29 @@ Start it without elevation. Windows shows a drive letter of an elevated program 
 The tests make small throwaway repositories. Those that need git-annex run it on Linux or in WSL, and are skipped on Windows without it.
 
 `src/Common` has no Windows code, so that a Linux drive can be added beside `src/Windows`.
+
+## See also
+
+| Tool | What it does | How this drive differs |
+| --- | --- | --- |
+| [`datalad-fuse`](https://github.com/datalad/datalad-fuse) | Mounts a DataLad dataset or a git-annex repository with FUSE, and reads only the needed parts of a file from the web addresses that git-annex knows | For Windows. Reads from a store that this machine sees as a folder, shows which files are local and which lack copies, and can change names |
+| [`git-annex-browser`](https://github.com/janttsu/git-annex-browser) | A terminal interface to browse a repository | A drive, so every program can open the files |
+| [`git-annex-turtle`](https://github.com/andrewringler/git-annex-turtle) | Badges and menus for git-annex in Finder, on macOS | For Windows, and the repository needs no content or work tree that Windows can read |
+| [`sharebox-fs`](https://github.com/chmduquesne/sharebox-fs) | A FUSE file system over git-annex that synchronises machines. No longer developed | For Windows. Never changes content |
+
+Last searched for similar tools on 2026-12-30.
+
+## Changelog
+
+All notable changes to this project will be documented in the [CHANGELOG](./CHANGELOG.md).
+
+## Support
+
+<!-- markdownlint-disable MD033 -->
+
+<a href="https://www.buymeacoffee.com/mnaoumov" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="60" width="217"></a>
+
+<!-- markdownlint-enable MD033 -->
 
 ## Licence
 
