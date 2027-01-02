@@ -1,0 +1,86 @@
+name: Bug report
+description: Report a bug and help improve git-annex-virtual-drive
+title: "[BUG] Don't forget to write a meaningful title"
+labels: bug
+assignees: mnaoumov
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Bug report
+
+        > [!WARNING]
+        >
+        > Incomplete, vague, or poorly described bug reports will be closed.
+        >
+        > Write the bug report in English, even when the bug concerns another language or a translation. All attachments must be in English too. Exception: examples and attachments that show a problem with non-English text. Non-English bug reports may be closed.
+  - type: textarea
+    attributes:
+      label: Description
+      description: A clear and concise description of the bug. Include any relevant details.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: Provide a step-by-step description. Say which folder of the drive it is in (`All`, `Local` or `Outbox`), and which program opens or changes the file.
+      placeholder: |
+        1. Run `git-annex-virtual-drive mount settings.json`
+        2. In Explorer, rename '...' in `All`
+        3. Notice that '...'
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Actual behavior
+      description: What actually happened? Include error messages if available.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version
+      description: Output of `git-annex-virtual-drive --version`, and the commit you built. ⚠️ Must be the latest one. If not, explain why above.
+      placeholder: 0.2.0, 7b5b5ef
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Operating system
+      placeholder: Windows 11
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: WinFsp, git and git-annex versions
+      placeholder: WinFsp 2.2, git 2.55.0, git-annex 10.20261201
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Repository and store
+      description: Where the repository is (on Windows or in WSL), and what kind of folder holds the content (a network share, a local disk, ...).
+      placeholder: The repository is in WSL (Ubuntu). The content is in a bare repository on a network share.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Settings and status
+      description: Your settings file, and the output of `git-annex-virtual-drive status <settings.json>` if the drive runs. Issues are public, so replace private names and paths first.
+  - type: textarea
+    attributes:
+      label: Attachments
+      description: Screenshots, videos, logs or sample files that help reproduce the bug.
+      placeholder: Drag and drop files here.
+  - type: checkboxes
+    attributes:
+      label: Confirmations
+      description: Ensure the following conditions are met
+      options:
+        - label: I have checked the repository's issues and haven't found any similar bugs
+          required: true

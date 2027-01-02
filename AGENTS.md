@@ -2,6 +2,12 @@
 
 The [README](README.md) says what the drive does and how to run it. This file is for whoever changes it.
 
+## Filing an issue (for AI agents and humans)
+
+Open issues through the [issue forms](https://github.com/mnaoumov/git-annex-virtual-drive/issues/new/choose), not as blank issues.
+
+Filing from the CLI or the API (`gh issue create --body`, or an AI agent filing for you) skips the form, and `gh issue create --template` cannot load an issue form. In that case, open the matching form in [`.github/ISSUE_TEMPLATE/`](https://github.com/mnaoumov/git-annex-virtual-drive/tree/HEAD/.github/ISSUE_TEMPLATE), copy every field as a `### <label>` heading in the form's order, and fill in each one. Always state the version you used and your operating system.
+
 ## Layout
 
 1. `src/Common`: no Windows code. `Settings`, `AnnexKey` (key, size, object path), `Tree` (every name in memory, with its state), `Repository` (git and git-annex processes), `ContentReader` (blocks of content by key), `Store` (keeps the tree fresh), `Changes` (changes of names and their commits), `Journal` (the changes on the disk), `Series` (what a commit does to each path).
